@@ -1,12 +1,15 @@
 use crate::chess::{Board, Color, XorShift64};
-use crate::config::{parse_duration_str, Config, EngineConfig, LabelMode, MatchupConfig, SearchLimit};
+use crate::config::{
+    parse_duration_str, Config, EngineConfig, LabelMode, MatchupConfig, SearchLimit,
+};
 use crate::openings::OpeningSource;
+use crate::shutdown::RunControl;
 use crate::uci::UciEngine;
-use crate::writer::{DataSink, GameCommit, GameFilterCounts, RunMetadata};
+use crate::writer::{CommitStatus, DataSink, GameCommit, GameFilterCounts, RunMetadata};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,19 +26,44 @@ struct GameJob {
     chess960: bool,
 }
 
-pub fn run_generation(cfg: Config) -> Result<RunMetadata, String> {
+struct GameLimit {
+    remaining: AtomicU64,
+    workers: AtomicUsize,
+}
+
+impl GameLimit {
+    fn reserve(&self, control: &RunControl) -> bool {
+        // A discarded opening or failed engine still consumes one attempt.
+        if self
+            .remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return true;
+        }
+        // Retire this worker. Only the last one can signal a global stop
+        // without interrupting a game that another worker already reserved.
+        if self.workers.fetch_sub(1, Ordering::Relaxed) == 1 {
+            control.stop("max_games");
+        }
+        false
+    }
+}
+
+pub fn run_generation(cfg: Config, interactive: bool) -> Result<RunMetadata, String> {
     let mut cfg = cfg;
     cfg.validate()?;
     let threads = cfg.resolve_threads();
     let max_duration = parse_duration_str(&cfg.general.duration)?;
     let max_games = cfg.general.max_games.filter(|&n| n > 0);
-    let max_positions = cfg.general.max_positions.filter(|&n| n > 0);
     let openings = Arc::new(OpeningSource::new(
         cfg.game.variant,
         cfg.game.book_path.as_deref(),
         &cfg.game.book_order,
     )?);
 
+    let control = Arc::new(RunControl::default());
+    control.install_handler()?;
     let sink = Arc::new(DataSink::new(&cfg)?);
     sink.log_line(&format!(
         "Starting Nekogen v{} | run_id={} | os={}/{} | threads={} | duration={} | variant={} | contributor={}",
@@ -49,7 +77,10 @@ pub fn run_generation(cfg: Config) -> Result<RunMetadata, String> {
         cfg.general.contributor
     ));
     if openings.book_len() > 0 {
-        sink.log_line(&format!("Loaded {} opening(s) from book", openings.book_len()));
+        sink.log_line(&format!(
+            "Loaded {} opening(s) from book",
+            openings.book_len()
+        ));
     }
     for m in &cfg.matchups {
         sink.log_line(&format!(
@@ -57,74 +88,13 @@ pub fn run_generation(cfg: Config) -> Result<RunMetadata, String> {
             m.white, m.black, m.weight, m.swap_colors, m.label_mode
         ));
     }
-    sink.log_line("Stop gracefully anytime: press Ctrl+C, or type 'q' + Enter (type 's' + Enter for stats).");
+    sink.log_line(
+        "Stop gracefully anytime: press Ctrl+C, or type 'q' + Enter (type 's' + Enter for stats).",
+    );
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let stop_reason = Arc::new(std::sync::Mutex::new(String::new()));
-    let set_stop = {
-        let stop_flag = Arc::clone(&stop_flag);
-        let stop_reason = Arc::clone(&stop_reason);
-        move |reason: &str| {
-            if !stop_flag.swap(true, Ordering::SeqCst) {
-                if let Ok(mut r) = stop_reason.lock() {
-                    *r = reason.to_string();
-                }
-            }
-        }
-    };
-
-    // Ctrl+C handler: first press stops gracefully; second press exits immediately
-    let ctrlc_flag = Arc::clone(&stop_flag);
-    let ctrlc_reason = Arc::clone(&stop_reason);
-    let ctrlc_sink = Arc::clone(&sink);
-    let ctrlc_count = Arc::new(AtomicU64::new(0));
-    let _ = ctrlc::set_handler(move || {
-        let n = ctrlc_count.fetch_add(1, Ordering::SeqCst);
-        if n == 0 {
-            ctrlc_sink.log_line("Ctrl+C received — stopping gracefully after current move/game (press again to force quit)...");
-            if !ctrlc_flag.swap(true, Ordering::SeqCst) {
-                if let Ok(mut r) = ctrlc_reason.lock() {
-                    *r = "ctrl_c".to_string();
-                }
-            }
-        } else {
-            eprintln!("\nForce quit requested.");
-            std::process::exit(130);
-        }
-    });
-
-    // Optional interactive stdin listener ('q'/'stop' = graceful stop, 's' = stats)
-    let stdin_stop = Arc::clone(&stop_flag);
-    let stdin_reason = Arc::clone(&stop_reason);
-    let stdin_sink = Arc::clone(&sink);
-    let _stdin_handle = thread::spawn(move || {
-        use std::io::BufRead;
-        let stdin = std::io::stdin();
-        let mut line = String::new();
-        loop {
-            if stdin_stop.load(Ordering::Relaxed) {
-                break;
-            }
-            line.clear();
-            match stdin.lock().read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let cmd = line.trim().to_ascii_lowercase();
-                    if cmd == "q" || cmd == "quit" || cmd == "stop" || cmd == "exit" {
-                        stdin_sink.log_line(&format!("Command '{cmd}' received — stopping gracefully..."));
-                        if !stdin_stop.swap(true, Ordering::SeqCst) {
-                            if let Ok(mut r) = stdin_reason.lock() {
-                                *r = "user_command".to_string();
-                            }
-                        }
-                        break;
-                    } else if cmd == "s" || cmd == "stats" || cmd == "status" {
-                        stdin_sink.log_line(&stdin_sink.format_status(max_duration));
-                    }
-                }
-            }
-        }
-    });
+    // A single reader owns stdin throughout generation and the optional quit menu.
+    // After Ctrl+C it may already be waiting for the first answer.
+    let mut input = crate::keyboard::Keyboard::new(interactive);
 
     // Weighted matchup CDF
     let total_w: f64 = cfg.matchups.iter().map(|m| m.weight).sum();
@@ -144,18 +114,23 @@ pub fn run_generation(cfg: Config) -> Result<RunMetadata, String> {
         .filter(|&s| s != 0)
         .unwrap_or_else(|| XorShift64::from_clock().next_u64());
 
-    let games_started = Arc::new(AtomicU64::new(0));
+    let game_limit = max_games.map(|limit| {
+        Arc::new(GameLimit {
+            remaining: AtomicU64::new(limit),
+            workers: AtomicUsize::new(threads),
+        })
+    });
     let mut handles = Vec::with_capacity(threads);
 
     for tid in 0..threads {
         let cfg_w = cfg.clone();
         let openings_w = Arc::clone(&openings);
         let sink_w = Arc::clone(&sink);
-        let stop_w = Arc::clone(&stop_flag);
-        let reason_w = Arc::clone(&stop_reason);
-        let started_w = Arc::clone(&games_started);
+        let worker = Arc::clone(&control);
+        let limit = game_limit.clone();
         let cdf_w = cdf.clone();
-        let worker_seed = base_seed.wrapping_add((tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let worker_seed =
+            base_seed.wrapping_add((tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
 
         handles.push(thread::spawn(move || {
             let mut rng = XorShift64::new(worker_seed);
@@ -163,19 +138,11 @@ pub fn run_generation(cfg: Config) -> Result<RunMetadata, String> {
             let mut pending_swap: Option<GameJob> = None;
 
             loop {
-                if stop_w.load(Ordering::Relaxed) {
+                if worker.stopped.load(Ordering::Acquire) {
                     break;
                 }
-                if let Some(mg) = max_games {
-                    let prev = started_w.load(Ordering::Relaxed);
-                    if prev >= mg {
-                        if !stop_w.swap(true, Ordering::SeqCst) {
-                            if let Ok(mut r) = reason_w.lock() {
-                                *r = "max_games".to_string();
-                            }
-                        }
-                        break;
-                    }
+                if limit.as_ref().is_some_and(|l| !l.reserve(&worker)) {
+                    break;
                 }
 
                 let job = if let Some(sw) = pending_swap.take() {
@@ -203,7 +170,6 @@ pub fn run_generation(cfg: Config) -> Result<RunMetadata, String> {
                     }
                 };
 
-                started_w.fetch_add(1, Ordering::Relaxed);
                 let matchup = &cfg_w.matchups[job.matchup_idx];
                 match play_one_game(
                     &cfg_w,
@@ -211,26 +177,24 @@ pub fn run_generation(cfg: Config) -> Result<RunMetadata, String> {
                     &job,
                     &mut engines,
                     &mut rng,
-                    &stop_w,
+                    &worker.stopped,
                     &sink_w,
                 ) {
-                    Ok(Some(commit)) => {
-                        if let Ok((_tg, tp)) = sink_w.commit_game(commit) {
-                            if let Some(mp) = max_positions {
-                                if tp >= mp {
-                                    if !stop_w.swap(true, Ordering::SeqCst) {
-                                        if let Ok(mut r) = reason_w.lock() {
-                                            *r = "max_positions".to_string();
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
+                    Ok(Some(commit)) => match sink_w.commit_game(commit) {
+                        Ok(CommitStatus::Continue) => {}
+                        Ok(CommitStatus::PositionLimit) => {
+                            worker.stop("max_positions");
+                            break;
                         }
-                    }
+                        Err(error) => {
+                            worker.stop("write_error");
+                            return Err(error);
+                        }
+                    },
                     Ok(None) => {
                         // Aborted cleanly (stop_flag) or discarded unbalanced opening
                     }
+                    Err(_) if worker.stopped.load(Ordering::Acquire) => break,
                     Err(e) => {
                         sink_w.record_crash();
                         sink_w.log_line(&format!("[WARN][T{tid}] Game error (recovering): {e}"));
@@ -239,8 +203,7 @@ pub fn run_generation(cfg: Config) -> Result<RunMetadata, String> {
                     }
                 }
             }
-            // Engines dropped here cleanly (quit + kill fallback) -> zero orphan processes!
-            drop(engines);
+            Ok(())
         }));
     }
 
@@ -250,18 +213,46 @@ pub fn run_generation(cfg: Config) -> Result<RunMetadata, String> {
     let stop_file_path = cfg.general.stop_file.as_deref().map(Path::new);
     let monitor_start = Instant::now();
 
-    while !stop_flag.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(200));
+    while !control.stopped.load(Ordering::Acquire) {
+        // A panicking worker can skip normal retirement. Let join report it.
+        if handles.iter().all(thread::JoinHandle::is_finished) {
+            break;
+        }
+        let poll = Duration::from_millis(200);
+        match input.command(poll) {
+            // Ctrl+C may have stopped generation while recv_timeout was waiting.
+            // The first line after the stop belongs to the export menu.
+            Ok(line) if control.stopped.load(Ordering::Acquire) => {
+                input.put_back(line);
+                break;
+            }
+            Ok(line) => match line.trim().to_ascii_lowercase().as_str() {
+                cmd @ ("q" | "quit" | "stop" | "exit") => {
+                    control.stop("user_command");
+                    sink.log_line(&format!(
+                        "Command '{cmd}' received — stopping gracefully..."
+                    ));
+                    break;
+                }
+                "s" | "stats" | "status" => sink.log_line(&sink.format_status(max_duration)),
+                _ => {}
+            },
+            Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(poll),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
         if let Some(dur) = max_duration {
             if monitor_start.elapsed() >= dur {
-                set_stop("duration_reached");
+                control.stop("duration_reached");
                 break;
             }
         }
         if let Some(sf) = stop_file_path {
             if sf.exists() {
-                sink.log_line(&format!("Stop file '{}' detected — stopping gracefully...", sf.display()));
-                set_stop("stop_file");
+                sink.log_line(&format!(
+                    "Stop file '{}' detected — stopping gracefully...",
+                    sf.display()
+                ));
+                control.stop("stop_file");
                 break;
             }
         }
@@ -271,17 +262,18 @@ pub fn run_generation(cfg: Config) -> Result<RunMetadata, String> {
         }
     }
 
-    for h in handles {
-        let _ = h.join();
+    // Always join all workers before closing the output, even on a write error.
+    let mut result = Ok(());
+    for handle in handles {
+        let worker = handle
+            .join()
+            .unwrap_or_else(|_| Err("Generation worker panicked".into()));
+        result = result.and(worker);
     }
+    result?;
 
-    let final_reason = stop_reason
-        .lock()
-        .ok()
-        .map(|s| if s.is_empty() { "completed".to_string() } else { s.clone() })
-        .unwrap_or_else(|| "completed".to_string());
-
-    let meta = sink.finalize(&cfg, threads, &final_reason)?;
+    let final_reason = control.reason();
+    let meta = sink.finalize(&cfg, threads, final_reason)?;
     sink.log_line(&sink.format_status(max_duration));
     sink.log_line(&format!(
         "Saved {} ({:.2} MB, {} positions, {} games, sha256={})",
@@ -296,6 +288,21 @@ pub fn run_generation(cfg: Config) -> Result<RunMetadata, String> {
         sink.meta_path.display(),
         sink.log_path.display()
     ));
+    if interactive
+        && meta.total_positions > 0
+        && matches!(final_reason, "user_command" | "ctrl_c")
+        && control.begin_export()
+    {
+        let cancelled = &control.cancel_export;
+        // An interrupt can race a cleanup failure. Never hide an error
+        // containing the location of the only remaining recovery copy.
+        if let Err(e) = crate::prompt::offer_export(&meta, input, cancelled) {
+            if e != crate::export::CANCELLED {
+                return Err(format!("Optional export failed: {e}"));
+            }
+            sink.log_line("Optional export cancelled.");
+        }
+    }
     Ok(meta)
 }
 
@@ -303,10 +310,11 @@ fn ensure_engine<'a>(
     engines: &'a mut HashMap<(String, bool), UciEngine>,
     cfg: &EngineConfig,
     chess960: bool,
+    stop: &AtomicBool,
 ) -> Result<&'a mut UciEngine, String> {
     let key = (cfg.name.clone(), chess960);
     if !engines.contains_key(&key) {
-        let eng = UciEngine::spawn(cfg, chess960)?;
+        let eng = UciEngine::spawn(cfg, chess960, stop)?;
         engines.insert(key.clone(), eng);
     }
     Ok(engines.get_mut(&key).expect("just inserted"))
@@ -363,9 +371,9 @@ fn play_one_game(
     }
 
     // Reset engines cleanly (only one ucinewgame when self-play shares the same engine instance)
-    ensure_engine(engines, w_cfg, job.chess960)?.new_game()?;
+    ensure_engine(engines, w_cfg, job.chess960, stop_flag)?.new_game(stop_flag)?;
     if b_name != w_name {
-        ensure_engine(engines, b_cfg, job.chess960)?.new_game()?;
+        ensure_engine(engines, b_cfg, job.chess960, stop_flag)?.new_game(stop_flag)?;
     }
 
     let (mut w_clock, w_inc) = match w_limit {
@@ -410,7 +418,7 @@ fn play_one_game(
 
         let move_start = Instant::now();
         let search_res = {
-            let eng = ensure_engine(engines, ecfg, job.chess960)?;
+            let eng = ensure_engine(engines, ecfg, job.chess960, stop_flag)?;
             eng.search(
                 &job.opening_fen,
                 &uci_moves,
@@ -423,6 +431,7 @@ fn play_one_game(
         };
         let out = match search_res {
             Ok(o) => o,
+            Err(_) if stop_flag.load(Ordering::Acquire) => return Ok(None),
             Err(e) => {
                 // Retry once on unexpected crash by dropping this engine and respawning
                 engines.remove(&(ecfg.name.clone(), job.chess960));

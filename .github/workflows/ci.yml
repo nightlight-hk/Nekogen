@@ -30,6 +30,14 @@ jobs:
         run: cargo test --release
       - name: Run perft & bulletformat selftest
         run: cargo run --release -- perft
+      - name: Check shutdown, pipes, merge publication and game limits
+        if: runner.os != 'Windows'
+        run: |
+          python3 tests/terminal.py target/release/nekogen
+          python3 tests/archives.py target/release/nekogen
+          python3 tests/space.py target/release/nekogen
+          python3 tests/output.py target/release/nekogen
+          python3 tests/game_limits.py target/release/nekogen
 
   check-windows-arm64:
     name: Build check (windows-arm64)

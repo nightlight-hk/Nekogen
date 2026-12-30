@@ -4,8 +4,100 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+// A forced exit skips destructors. Register children under the same lock as
+// spawn and reap, so shutdown never misses a child or targets a reused PID.
+// None permanently closes the registry to new spawns.
+static CHILDREN: Mutex<Option<BTreeMap<u32, Child>>> = Mutex::new(Some(BTreeMap::new()));
+
+fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{killpg, Signal};
+        use nix::unistd::Pid;
+
+        // process_group(0) gives each engine its own group. Signal it before
+        // reaping the launcher, while the launcher PID cannot be reused.
+        let pgid = child.id() as i32;
+        if pgid > 1 {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
+pub(crate) fn terminate_all() {
+    let mut registry = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut children) = registry.take() {
+        for child in children.values_mut() {
+            terminate(child);
+        }
+        for child in children.values_mut() {
+            let _ = child.wait();
+        }
+    }
+}
+
+struct EngineChild {
+    id: u32,
+    readers: Option<[JoinHandle<()>; 2]>,
+}
+
+// A launcher can exit before the engine closes its pipes, and an engine
+// can close both pipes before it finishes cleaning up. Check both without
+// reaping the group leader. nix does not expose waitid on macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn leader_exited(id: u32) -> bool {
+    use nix::libc;
+
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: waitid receives writable siginfo_t storage. Zeroing si_pid
+    // covers WNOHANG implementations that leave the buffer untouched.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, id, &mut info, flags) == 0 && info.si_pid() == id as i32
+    }
+}
+
+impl Drop for EngineChild {
+    fn drop(&mut self) {
+        let start = Instant::now();
+        loop {
+            let mut registry = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(children) = registry.as_mut() else {
+                return; // Already reaped by terminate_all.
+            };
+            let Some(child) = children.get_mut(&self.id) else {
+                return;
+            };
+            #[cfg(not(unix))]
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                children.remove(&self.id);
+                return;
+            }
+
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let done = self
+                .readers
+                .as_ref()
+                .is_some_and(|readers| readers.iter().all(JoinHandle::is_finished))
+                && leader_exited(self.id);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let done = false;
+            if done || start.elapsed() >= Duration::from_millis(250) {
+                terminate(child);
+                let _ = child.wait();
+                children.remove(&self.id);
+                return;
+            }
+            drop(registry);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -28,20 +120,26 @@ pub struct UciEngine {
     pub startup_timeout: Duration,
     pub move_timeout: Duration,
     pub score_scale: f64,
-    child: Child,
+    child: EngineChild,
     stdin: ChildStdin,
     rx: Receiver<String>,
-    _stdout_thread: JoinHandle<()>,
-    _stderr_thread: JoinHandle<()>,
 }
 
 impl UciEngine {
-    pub fn spawn(cfg: &EngineConfig, chess960: bool) -> Result<Self, String> {
+    pub fn spawn(cfg: &EngineConfig, chess960: bool, stop: &AtomicBool) -> Result<Self, String> {
         let mut cmd = Command::new(&cfg.path);
         cmd.args(&cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        // Let Nekogen handle terminal Ctrl+C and stop engines via UCI. Otherwise
+        // the terminal can kill them mid-search and record a spurious crash.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         #[cfg(windows)]
         {
@@ -50,22 +148,23 @@ impl UciEngine {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = cmd
+        let mut registry = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        let children = registry.as_mut().ok_or("Engine shutdown in progress")?;
+        let mut process = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn engine '{}' ({}): {e}", cfg.name, cfg.path))?;
-
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("Engine '{}' missing stdin pipe", cfg.name))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("Engine '{}' missing stdout pipe", cfg.name))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| format!("Engine '{}' missing stderr pipe", cfg.name))?;
+        let stdin = process.stdin.take();
+        let stdout = process.stdout.take();
+        let stderr = process.stderr.take();
+        let mut child = EngineChild {
+            id: process.id(),
+            readers: None,
+        };
+        children.insert(child.id, process);
+        drop(registry);
+        let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
+            return Err(format!("Engine '{}' missing a UCI pipe", cfg.name));
+        };
 
         let (tx, rx) = mpsc::channel::<String>();
         let stdout_thread = thread::spawn(move || {
@@ -91,6 +190,7 @@ impl UciEngine {
             }
         });
 
+        child.readers = Some([stdout_thread, stderr_thread]);
         let mut eng = Self {
             name: cfg.name.clone(),
             path: cfg.path.clone(),
@@ -103,11 +203,9 @@ impl UciEngine {
             child,
             stdin,
             rx,
-            _stdout_thread: stdout_thread,
-            _stderr_thread: stderr_thread,
         };
 
-        eng.handshake()?;
+        eng.handshake(stop)?;
         Ok(eng)
     }
 
@@ -119,26 +217,28 @@ impl UciEngine {
             .map_err(|e| format!("Failed writing '{cmd}' to '{}': {e}", self.name))
     }
 
-    fn wait_for<F>(&mut self, timeout: Duration, mut pred: F) -> Result<String, String>
+    fn wait_for<F>(&mut self, stop: &AtomicBool, mut pred: F) -> Result<(), String>
     where
         F: FnMut(&str) -> bool,
     {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + self.startup_timeout;
         loop {
+            if stop.load(Ordering::Acquire) {
+                return Err("Engine startup cancelled".into());
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Err(format!("Timed out waiting for engine '{}'", self.name));
             }
-            match self.rx.recv_timeout(deadline - now) {
+            let poll = Duration::from_millis(50).min(deadline - now);
+            match self.rx.recv_timeout(poll) {
                 Ok(line) => {
                     let trimmed = line.trim();
                     if pred(trimmed) {
-                        return Ok(trimmed.to_string());
+                        return Ok(());
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(format!("Timed out waiting for engine '{}'", self.name));
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(format!("Engine '{}' terminated unexpectedly", self.name));
                 }
@@ -146,9 +246,9 @@ impl UciEngine {
         }
     }
 
-    fn handshake(&mut self) -> Result<(), String> {
+    fn handshake(&mut self, stop: &AtomicBool) -> Result<(), String> {
         self.send("uci")?;
-        self.wait_for(self.startup_timeout, |l| l == "uciok")?;
+        self.wait_for(stop, |l| l == "uciok")?;
 
         // Apply configured options (skip UCI_Chess960 if we override it below)
         let opts: Vec<(String, String)> = self
@@ -168,15 +268,13 @@ impl UciEngine {
         ))?;
 
         self.send("isready")?;
-        self.wait_for(self.startup_timeout, |l| l == "readyok")?;
-        Ok(())
+        self.wait_for(stop, |l| l == "readyok")
     }
 
-    pub fn new_game(&mut self) -> Result<(), String> {
+    pub fn new_game(&mut self, stop: &AtomicBool) -> Result<(), String> {
         self.send("ucinewgame")?;
         self.send("isready")?;
-        self.wait_for(self.startup_timeout, |l| l == "readyok")?;
-        Ok(())
+        self.wait_for(stop, |l| l == "readyok")
     }
 
     pub fn search(
@@ -316,15 +414,7 @@ fn parse_info_line(
 
 impl Drop for UciEngine {
     fn drop(&mut self) {
+        // EngineChild gives the engine a short grace period before killing it.
         let _ = self.send("quit");
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(250) {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }

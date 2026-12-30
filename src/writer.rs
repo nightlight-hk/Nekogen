@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -104,13 +104,26 @@ pub struct GameCommit {
     pub filters: GameFilterCounts,
 }
 
+pub enum CommitStatus {
+    Continue,
+    PositionLimit,
+}
+
 struct SinkInner {
-    data_writer: BufWriter<File>,
+    data_writer: Option<BufWriter<File>>,
     pgn_writer: Option<BufWriter<File>>,
     log_writer: BufWriter<File>,
     hasher: Sha256,
     data_bytes: u64,
+    max_positions: Option<u64>,
     stats: LiveStats,
+}
+
+impl SinkInner {
+    fn remaining_positions(&self) -> Option<u64> {
+        self.max_positions
+            .map(|limit| limit.saturating_sub(self.stats.total_positions))
+    }
 }
 
 pub struct DataSink {
@@ -126,6 +139,10 @@ pub struct DataSink {
 
 impl DataSink {
     pub fn new(cfg: &Config) -> Result<Self, String> {
+        Self::new_at(cfg, Utc::now())
+    }
+
+    fn new_at(cfg: &Config, started_at: DateTime<Utc>) -> Result<Self, String> {
         let data_dir = Path::new(&cfg.output.data_dir);
         let log_dir = Path::new(&cfg.output.log_dir);
         fs::create_dir_all(data_dir)
@@ -133,39 +150,62 @@ impl DataSink {
         fs::create_dir_all(log_dir)
             .map_err(|e| format!("Failed creating log dir '{}': {e}", log_dir.display()))?;
 
-        let started_at = Utc::now();
         let stamp = started_at.format("%Y%m%d_%H%M%S");
         let clean_name: String = cfg
             .output
             .run_name
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
-        let run_id = format!("{clean_name}_{stamp}");
-
-        let data_path = data_dir.join(format!("{run_id}.data"));
-        let meta_path = data_dir.join(format!("{run_id}.meta.json"));
+        let base = format!("{clean_name}_{stamp}");
+        let mut suffix = 0u64;
+        // The exclusive data file creation is the reservation. Checking for
+        // existence alone races when two generators start in the same second.
+        let (run_id, data_path, data_file) = loop {
+            let id = if suffix == 0 {
+                base.clone()
+            } else {
+                format!("{base}_{suffix}")
+            };
+            suffix += 1;
+            let path = data_dir.join(format!("{id}.data"));
+            if path.with_extension("meta.json").exists()
+                || path.with_extension("pgn").exists()
+                || log_dir.join(format!("nekogen_{id}.log")).exists()
+            {
+                continue;
+            }
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => break (id, path, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Failed creating '{}': {e}", path.display())),
+            }
+        };
+        let meta_path = data_path.with_extension("meta.json");
         let log_path = log_dir.join(format!("nekogen_{run_id}.log"));
         let pgn_path = cfg
             .output
             .write_pgn
-            .then(|| data_dir.join(format!("{run_id}.pgn")));
-
-        let data_file = File::create(&data_path)
-            .map_err(|e| format!("Failed creating '{}': {e}", data_path.display()))?;
-        let pgn_writer = if let Some(ref pp) = pgn_path {
-            Some(BufWriter::new(
-                File::create(pp)
-                    .map_err(|e| format!("Failed creating '{}': {e}", pp.display()))?,
-            ))
-        } else {
-            None
+            .then(|| data_path.with_extension("pgn"));
+        let create = |path: &Path| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| format!("Failed creating '{}': {e}", path.display()))
         };
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .map_err(|e| format!("Failed creating '{}': {e}", log_path.display()))?;
+        let pgn_writer = pgn_path
+            .as_deref()
+            .map(create)
+            .transpose()?
+            .map(BufWriter::new);
+        let log_file = create(&log_path)?;
 
         Ok(Self {
             run_id,
@@ -176,11 +216,12 @@ impl DataSink {
             log_path,
             meta_path,
             inner: Mutex::new(SinkInner {
-                data_writer: BufWriter::with_capacity(256 * 1024, data_file),
+                data_writer: Some(BufWriter::with_capacity(256 * 1024, data_file)),
                 pgn_writer,
                 log_writer: BufWriter::new(log_file),
                 hasher: Sha256::new(),
                 data_bytes: 0,
+                max_positions: cfg.general.max_positions.filter(|&n| n > 0),
                 stats: LiveStats::default(),
             }),
         })
@@ -196,9 +237,21 @@ impl DataSink {
         }
     }
 
-    pub fn commit_game(&self, commit: GameCommit) -> Result<(u64, u64), String> {
+    pub fn commit_game(&self, mut commit: GameCommit) -> Result<CommitStatus, String> {
         let mut g = self.inner.lock().map_err(|_| "DataSink mutex poisoned")?;
 
+        // A worker may already be waiting on this lock when another fills
+        // the cap. Keep the last game's full PGN and result, then ignore peers.
+        let remaining = g.remaining_positions();
+        let writer = g.data_writer.as_mut().ok_or("Run already finalized")?;
+        if let Some(left) = remaining {
+            if left == 0 {
+                return Ok(CommitStatus::PositionLimit);
+            }
+            commit
+                .records
+                .truncate(usize::try_from(left).unwrap_or(usize::MAX));
+        }
         if !commit.records.is_empty() {
             let raw_bytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(
@@ -206,7 +259,7 @@ impl DataSink {
                     commit.records.len() * std::mem::size_of::<ChessBoard>(),
                 )
             };
-            g.data_writer
+            writer
                 .write_all(raw_bytes)
                 .map_err(|e| format!("Failed writing data: {e}"))?;
             g.hasher.update(raw_bytes);
@@ -214,7 +267,7 @@ impl DataSink {
         }
 
         if let (Some(ref mut pw), Some(ref pgn)) = (&mut g.pgn_writer, &commit.pgn) {
-            let _ = writeln!(pw, "{pgn}\n");
+            writeln!(pw, "{pgn}\n").map_err(|e| format!("Failed writing PGN: {e}"))?;
         }
 
         let pos_added = commit.records.len() as u64;
@@ -245,18 +298,26 @@ impl DataSink {
             ms.draws += 1;
         }
 
-        Ok((g.stats.total_games, g.stats.total_positions))
+        Ok(if g.remaining_positions() == Some(0) {
+            CommitStatus::PositionLimit
+        } else {
+            CommitStatus::Continue
+        })
     }
 
     pub fn record_crash(&self) {
         if let Ok(mut g) = self.inner.lock() {
-            g.stats.crashed_games += 1;
+            if g.remaining_positions() != Some(0) {
+                g.stats.crashed_games += 1;
+            }
         }
     }
 
     pub fn record_unbalanced(&self) {
         if let Ok(mut g) = self.inner.lock() {
-            g.stats.discarded_unbalanced += 1;
+            if g.remaining_positions() != Some(0) {
+                g.stats.discarded_unbalanced += 1;
+            }
         }
     }
 
@@ -288,20 +349,37 @@ impl DataSink {
         )
     }
 
-    pub fn finalize(&self, cfg: &Config, threads: usize, stop_reason: &str) -> Result<RunMetadata, String> {
+    pub fn finalize(
+        &self,
+        cfg: &Config,
+        threads: usize,
+        stop_reason: &str,
+    ) -> Result<RunMetadata, String> {
         let finished_at = Utc::now();
         let elapsed_secs = self.started_instant.elapsed().as_secs_f64().max(0.001);
         let mut g = self.inner.lock().map_err(|_| "DataSink mutex poisoned")?;
-        g.data_writer
+        // Close the data file before the quit menu can remove this pair.
+        // The log writer remains available for status and cancellation.
+        let mut writer = g.data_writer.take().ok_or("Run already finalized")?;
+        writer
             .flush()
             .map_err(|e| format!("Failed flushing data: {e}"))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|e| format!("Failed syncing data: {e}"))?;
+        drop(writer);
         if let Some(ref mut pw) = g.pgn_writer {
-            let _ = pw.flush();
+            pw.flush()
+                .map_err(|e| format!("Failed flushing PGN: {e}"))?;
         }
         let _ = g.log_writer.flush();
 
         let digest = g.hasher.clone().finalize();
-        let sha256 = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let sha256 = digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
 
         let meta = RunMetadata {
             run_id: self.run_id.clone(),
@@ -341,8 +419,21 @@ impl DataSink {
 
         let json = serde_json::to_string_pretty(&meta)
             .map_err(|e| format!("Failed serializing metadata: {e}"))?;
-        fs::write(&self.meta_path, json)
-            .map_err(|e| format!("Failed writing metadata '{}': {e}", self.meta_path.display()))?;
+        // The metadata marks a completed run. Publish it only after both
+        // the data and the full JSON are on disk, without replacing a peer.
+        let dir = self.meta_path.parent().unwrap_or(Path::new("."));
+        let mut temp = crate::publication::new_output(dir)
+            .map_err(|e| format!("Failed creating temporary metadata: {e}"))?;
+        temp.write_all(json.as_bytes())
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|e| {
+                format!(
+                    "Failed writing metadata '{}': {e}",
+                    self.meta_path.display()
+                )
+            })?;
+        temp.persist_noclobber(&self.meta_path)
+            .map_err(|e| format!("Failed saving metadata '{}': {e}", self.meta_path.display()))?;
 
         let _ = writeln!(
             g.log_writer,
@@ -357,5 +448,106 @@ impl DataSink {
         let _ = g.log_writer.flush();
 
         Ok(meta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PRESET_NEKOCHESS;
+
+    #[test]
+    fn late_worker_cannot_change_a_capped_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: Config = toml::from_str(PRESET_NEKOCHESS).unwrap();
+        cfg.output.data_dir = dir.path().to_string_lossy().into_owned();
+        cfg.output.log_dir = cfg.output.data_dir.clone();
+        cfg.output.write_pgn = true;
+        cfg.general.max_positions = Some(1);
+        let sink = DataSink::new(&cfg).unwrap();
+        // A second worker can already have completed its game before the
+        // first worker signals the stop, even if it has no eligible records.
+        for (name, count) in [("first", 2), ("late", 1), ("filtered", 0)] {
+            sink.commit_game(GameCommit {
+                matchup_key: name.into(),
+                result_white: 1.0,
+                records: vec![ChessBoard::default(); count],
+                pgn: Some(name.into()),
+                filters: GameFilterCounts {
+                    min_ply: 1,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        }
+        sink.record_crash();
+        sink.record_unbalanced();
+        let meta = sink.finalize(&cfg, 3, "max_positions").unwrap();
+        assert_eq!(meta.total_positions, 1);
+        assert_eq!(meta.total_games, 1);
+        assert_eq!(meta.white_wins, 1);
+        assert_eq!(meta.filtered_min_ply, 1);
+        assert_eq!(meta.crashed_games, 0);
+        assert_eq!(meta.discarded_unbalanced, 0);
+        assert_eq!(meta.matchups.len(), 1);
+        assert_eq!(meta.matchups["first"].positions, 1);
+        assert_eq!(
+            fs::read_to_string(sink.pgn_path.unwrap()).unwrap(),
+            "first\n\n"
+        );
+    }
+
+    #[test]
+    fn same_second_runs_keep_independent_files_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: Config = toml::from_str(PRESET_NEKOCHESS).unwrap();
+        cfg.output.data_dir = dir.path().to_string_lossy().into_owned();
+        cfg.output.log_dir = cfg.output.data_dir.clone();
+        cfg.output.write_pgn = true;
+        let now = Utc::now();
+        let first = DataSink::new_at(&cfg, now).unwrap();
+        let second = DataSink::new_at(&cfg, now).unwrap();
+        assert_eq!(second.run_id, format!("{}_1", first.run_id));
+        assert_ne!(first.log_path, second.log_path);
+        assert_ne!(first.pgn_path, second.pgn_path);
+
+        let mut digests = Vec::new();
+        for (score, run) in [(1, &first), (2, &second)] {
+            run.commit_game(GameCommit {
+                matchup_key: "self".into(),
+                result_white: 0.5,
+                records: vec![ChessBoard {
+                    score,
+                    ..Default::default()
+                }],
+                pgn: Some(format!("game {score}")),
+                filters: Default::default(),
+            })
+            .unwrap();
+            assert!(!run.meta_path.exists());
+            run.finalize(&cfg, 1, "ctrl_c").unwrap();
+        }
+        for run in [&first, &second] {
+            let meta: RunMetadata =
+                serde_json::from_reader(File::open(&run.meta_path).unwrap()).unwrap();
+            let bytes = fs::read(&run.data_path).unwrap();
+            assert_eq!(meta.run_id, run.run_id);
+            assert_eq!(meta.data_bytes, bytes.len() as u64);
+            assert_eq!(meta.sha256, format!("{:x}", Sha256::digest(bytes)));
+            digests.push(meta.sha256);
+        }
+        assert_ne!(digests[0], digests[1]);
+    }
+
+    #[test]
+    fn metadata_cannot_overwrite_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: Config = toml::from_str(PRESET_NEKOCHESS).unwrap();
+        cfg.output.data_dir = dir.path().to_string_lossy().into_owned();
+        cfg.output.log_dir = cfg.output.data_dir.clone();
+        let sink = DataSink::new(&cfg).unwrap();
+        fs::write(&sink.meta_path, b"other run").unwrap();
+        assert!(sink.finalize(&cfg, 1, "ctrl_c").is_err());
+        assert_eq!(fs::read(&sink.meta_path).unwrap(), b"other run");
     }
 }

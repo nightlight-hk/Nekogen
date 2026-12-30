@@ -29,7 +29,7 @@ pub struct GeneralConfig {
     pub threads: usize,
     /// Run duration: "infinite", "0", "45s", "30m", "2h", "1h30m".
     pub duration: String,
-    /// Optional hard limit on completed games (None or 0 = unlimited).
+    /// Optional hard limit on game attempts (None or 0 = unlimited).
     pub max_games: Option<u64>,
     /// Optional hard limit on saved positions (None or 0 = unlimited).
     pub max_positions: Option<u64>,
