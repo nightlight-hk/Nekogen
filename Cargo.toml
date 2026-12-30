@@ -1,6 +1,6 @@
 [package]
 name = "nekogen"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 description = "Cross-platform multi-engine chess NNUE training data generator (bulletformat)"
