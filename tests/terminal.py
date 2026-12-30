@@ -223,6 +223,9 @@ def fifo_test(binary, root):
             assert process.wait(timeout=5) == 0
         finally:
             os.close(fd)
+            # Popen.__exit__ would otherwise wait forever for a blocked open.
+            if process.poll() is None:
+                process.kill()
 
     # Leave the reader connected but do not drain the full pipe.
     with source.open("wb") as file:

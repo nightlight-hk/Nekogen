@@ -21,10 +21,12 @@ impl PipeWriter {
         // immediately reuse the same inode number after unlink + mkfifo.
         #[cfg(target_os = "linux")]
         let _pin = {
-            let file = File::options()
-                .read(true)
-                .custom_flags(nix::libc::O_PATH | nix::libc::O_NOFOLLOW)
-                .open(path)
+            // On musl O_ACCMODE includes O_PATH, so OpenOptions masks it
+            // out of custom_flags and would block opening the FIFO for read.
+            use rustix::fs::{open, Mode, OFlags};
+            let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let file = open(path, flags, Mode::empty())
+                .map(File::from)
                 .map_err(|e| format!("Failed checking pipe '{}': {e}", path.display()))?;
             check_stream(path, expected, file.metadata())?;
             file
